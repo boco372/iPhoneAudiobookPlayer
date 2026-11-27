@@ -1,17 +1,15 @@
-//
-//  AudiobooksApp.swift
-//  Audiobooks
-//
-//  Created by bob on 22/11/2026.
-//
-
 import SwiftUI
 
 @main
 struct AudiobooksApp: App {
+    @StateObject private var library = LibraryStore()
+    @StateObject private var player = PlayerManager()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            LibraryView()
+                .environmentObject(library)
+                .environmentObject(player)
         }
     }
 }
