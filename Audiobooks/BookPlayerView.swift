@@ -41,7 +41,7 @@ struct BookPlayerView: View {
             Section("Chapters") {
                 ForEach(Array(book.chapters.enumerated()), id: \.element.id) { index, chapter in
                     Button {
-                        player.loadChapter(index, play: true)
+                        player.playChapter(index)
                     } label: {
                         HStack {
                             Text(chapter.title)

@@ -33,7 +33,7 @@ final class PlayerManager: ObservableObject {
     }
     @Published private(set) var sleepRemaining: Double
 
-    /// Quiet mode plays at half of the phone's volume, for late at night.
+    /// Quiet mode plays at a reduced volume, for late at night.
     @Published var quietMode: Bool {
         didSet {
             UserDefaults.standard.set(quietMode, forKey: "quietMode")
@@ -41,7 +41,7 @@ final class PlayerManager: ObservableObject {
         }
     }
     /// How loud quiet mode is, as a fraction of normal (0.2 = 20%).
-    private let quietLevel: Float = 0.2 
+    private let quietLevel: Float = 0.2
 
     private var baseVolume: Float { quietMode ? quietLevel : 1 }
 
@@ -71,6 +71,14 @@ final class PlayerManager: ObservableObject {
     private let fadeSeconds: Double = 10
     /// How hard you have to shake (in g, gravity removed). Lower = more sensitive.
     private let shakeThreshold: Double = 1.5
+    /// A soft "ding" plays this many seconds before the sleep timer ends.
+    private let warningSeconds: Double = 60
+    /// Rewind after a pause is  rewindFactor × √(seconds paused),  up to rewindMaxSeconds.
+    /// (10 s pause ≈ 9 s back, 1 min ≈ 23 s, 5 min ≈ 52 s, 15 min ≈ 90 s, 27+ min = 2 min.)
+    private let rewindFactor: Double = 3
+    private let rewindMaxSeconds: Double = 120
+    /// Pauses shorter than this don't rewind at all.
+    private let rewindMinPause: Double = 5
 
     // MARK: - Private
 
@@ -82,6 +90,10 @@ final class PlayerManager: ObservableObject {
 
     private let motion = CMMotionManager()
     private var lastShake = Date.distantPast
+
+    private var dingPlayer: AVAudioPlayer?
+    private var warningPlayed = false
+    private var skipNextPauseStamp = false
 
     // MARK: - Init
 
@@ -122,6 +134,7 @@ final class PlayerManager: ObservableObject {
             Task { @MainActor [weak self] in self?.tick() }
         }
 
+        dingPlayer = Self.makeDingPlayer()
         setupRemoteCommands()
     }
 
@@ -129,6 +142,8 @@ final class PlayerManager: ObservableObject {
 
     func open(_ book: Book) {
         saveProgress()
+        // Switching books isn't a "pause", so it shouldn't cause a rewind later.
+        if isPlaying { skipNextPauseStamp = true }
         player.pause()
         self.book = book
 
@@ -190,7 +205,57 @@ final class PlayerManager: ObservableObject {
     }
 
     func togglePlayPause() {
-        isPlaying ? pause() : play()
+        isPlaying ? pause() : userPlay()
+    }
+
+    /// Used whenever the person presses play (screen, headphones, lock screen).
+    /// Starts a fresh sleep period, and rewinds a little if playback was paused for a while.
+    func userPlay() {
+        guard book != nil, !isPlaying else { return }
+        let rewind = rewindAmount()
+        clearPauseStamp()
+        resetSleepTimer()
+        if rewind > 0 {
+            Task { [weak self] in
+                await self?.skipAsync(-rewind)
+                self?.play()
+            }
+        } else {
+            play()
+        }
+    }
+
+    /// Used when a chapter is chosen from the list: also counts as pressing play.
+    func playChapter(_ index: Int) {
+        clearPauseStamp()
+        resetSleepTimer()
+        loadChapter(index, play: true)
+    }
+
+    // MARK: - Rewind after a pause
+
+    private func rewindAmount() -> Double {
+        let defaults = UserDefaults.standard
+        guard let book,
+              defaults.string(forKey: "pausedKey") == progressKey(for: book),
+              defaults.object(forKey: "pausedAt") != nil else { return 0 }
+        let pausedFor = Date().timeIntervalSince1970 - defaults.double(forKey: "pausedAt")
+        guard pausedFor >= rewindMinPause else { return 0 }
+        return min(rewindMaxSeconds, rewindFactor * pausedFor.squareRoot())
+    }
+
+    /// Remember when and where playback stopped. Kept on disk so it also works after the app restarts.
+    private func stampPause() {
+        guard let book else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(Date().timeIntervalSince1970, forKey: "pausedAt")
+        defaults.set(progressKey(for: book), forKey: "pausedKey")
+    }
+
+    private func clearPauseStamp() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "pausedAt")
+        defaults.removeObject(forKey: "pausedKey")
     }
 
     func nextChapter() {
@@ -266,9 +331,15 @@ final class PlayerManager: ObservableObject {
         isPlaying = playing
         if playing {
             startShakeDetection()
+            clearPauseStamp()
         } else {
             stopShakeDetection()
             saveProgress()
+            if skipNextPauseStamp {
+                skipNextPauseStamp = false
+            } else {
+                stampPause()
+            }
         }
         updateNowPlaying()
     }
@@ -291,6 +362,7 @@ final class PlayerManager: ObservableObject {
 
     private func resetSleepTimer() {
         sleepRemaining = sleepSeconds
+        warningPlayed = false
         player.volume = baseVolume
     }
 
@@ -303,11 +375,68 @@ final class PlayerManager: ObservableObject {
         sleepRemaining = max(0, sleepRemaining - 1)
         player.volume = sleepRemaining < fadeSeconds ? baseVolume * Float(sleepRemaining / fadeSeconds) : baseVolume
 
+        // A soft ding about a minute before the end (not for very short timers).
+        if !warningPlayed, sleepSeconds > warningSeconds, sleepRemaining > 0, sleepRemaining <= warningSeconds {
+            warningPlayed = true
+            playDing()
+        }
+
         if sleepRemaining <= 0 {
             player.pause()
             // Re-arm: pressing play starts a brand new sleep period.
             resetSleepTimer()
         }
+    }
+
+    private func playDing() {
+        guard let dingPlayer else { return }
+        dingPlayer.volume = baseVolume
+        dingPlayer.currentTime = 0
+        dingPlayer.play()
+    }
+
+    /// Builds a short bell-like tone in code, so no sound file is needed.
+    private static func makeDingPlayer() -> AVAudioPlayer? {
+        let sampleRate = 44100
+        let count = sampleRate          // one second of sound
+        var samples: [Int16] = []
+        samples.reserveCapacity(count)
+        for i in 0..<count {
+            let t = Double(i) / Double(sampleRate)
+            let attack = min(1.0, t / 0.004)
+            let envelope = exp(-5.0 * t) * attack
+            let a = sin(2 * Double.pi * 880 * t)
+            let b = sin(2 * Double.pi * 1320 * t)
+            let c = sin(2 * Double.pi * 1760 * t)
+            let tone = 0.6 * a + 0.25 * b + 0.15 * c
+            let level = max(-1.0, min(1.0, tone * envelope))
+            samples.append(Int16(level * 0.7 * Double(Int16.max)))
+        }
+
+        func le16(_ v: UInt16) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8)] }
+        func le32(_ v: UInt32) -> [UInt8] {
+            [UInt8(v & 0xff), UInt8((v >> 8) & 0xff), UInt8((v >> 16) & 0xff), UInt8((v >> 24) & 0xff)]
+        }
+
+        var bytes: [UInt8] = []
+        bytes += Array("RIFF".utf8)
+        bytes += le32(UInt32(36 + count * 2))
+        bytes += Array("WAVE".utf8)
+        bytes += Array("fmt ".utf8)
+        bytes += le32(16)
+        bytes += le16(1)                              // PCM
+        bytes += le16(1)                              // mono
+        bytes += le32(UInt32(sampleRate))
+        bytes += le32(UInt32(sampleRate * 2))
+        bytes += le16(2)
+        bytes += le16(16)
+        bytes += Array("data".utf8)
+        bytes += le32(UInt32(count * 2))
+        for s in samples { bytes += le16(UInt16(bitPattern: s)) }
+
+        let player = try? AVAudioPlayer(data: Data(bytes))
+        player?.prepareToPlay()
+        return player
     }
 
     // MARK: - Shake to reset
@@ -373,7 +502,7 @@ final class PlayerManager: ObservableObject {
         let center = MPRemoteCommandCenter.shared()
 
         center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in self?.play() }
+            Task { @MainActor [weak self] in self?.userPlay() }
             return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
