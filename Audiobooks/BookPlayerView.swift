@@ -6,6 +6,10 @@ struct BookPlayerView: View {
 
     @State private var scrubbing = false
     @State private var scrubValue = 0.0
+    @State private var opened = false
+
+    /// The book the player is on. It can move on to the next folder by itself.
+    private var shown: Book { player.book ?? book }
 
     private let sleepOptions = [1, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180]
 
@@ -39,7 +43,7 @@ struct BookPlayerView: View {
             }
 
             Section("Chapters") {
-                ForEach(Array(book.chapters.enumerated()), id: \.element.id) { index, chapter in
+                ForEach(Array(shown.chapters.enumerated()), id: \.element.id) { index, chapter in
                     Button {
                         player.playChapter(index)
                     } label: {
@@ -56,22 +60,25 @@ struct BookPlayerView: View {
                 }
             }
         }
-        .navigationTitle(book.title)
+        .navigationTitle(shown.title)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            // Only open the book you tapped the first time; later the player may have moved on.
+            guard !opened else { return }
+            opened = true
             if player.book?.id != book.id { player.open(book) }
         }
     }
 
     private func isCurrent(_ index: Int) -> Bool {
-        player.book?.id == book.id && player.chapterIndex == index
+        player.book != nil && player.chapterIndex == index
     }
 
     // MARK: Pieces
 
     private var nowPlayingHeader: some View {
         VStack(spacing: 4) {
-            Text(book.series.map { "\(book.author) · \($0)" } ?? book.author)
+            Text(shown.series.map { "\(shown.author) · \($0)" } ?? shown.author)
                 .font(.subheadline).foregroundStyle(.secondary)
             Text(currentChapterTitle).font(.headline).multilineTextAlignment(.center)
         }
@@ -79,8 +86,8 @@ struct BookPlayerView: View {
     }
 
     private var currentChapterTitle: String {
-        guard player.book?.id == book.id, book.chapters.indices.contains(player.chapterIndex) else { return book.title }
-        return book.chapters[player.chapterIndex].title
+        guard shown.chapters.indices.contains(player.chapterIndex) else { return shown.title }
+        return shown.chapters[player.chapterIndex].title
     }
 
     private var scrubber: some View {

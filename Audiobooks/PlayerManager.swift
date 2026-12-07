@@ -91,7 +91,11 @@ final class PlayerManager: ObservableObject {
     private let motion = CMMotionManager()
     private var lastShake = Date.distantPast
 
+    /// All books in the order they appear in the list, so we know which folder comes next.
+    var bookOrder: [Book] = []
+
     private var dingPlayer: AVAudioPlayer?
+    private var resetPlayer: AVAudioPlayer?
     private var warningPlayed = false
     private var skipNextPauseStamp = false
 
@@ -134,13 +138,16 @@ final class PlayerManager: ObservableObject {
             Task { @MainActor [weak self] in self?.tick() }
         }
 
-        dingPlayer = Self.makeDingPlayer()
+        // Warning ding: one bell. Reset chime: two quick rising notes, so they sound different.
+        dingPlayer = Self.makeTonePlayer(notes: [(start: 0, freq: 880)], seconds: 1, decay: 5)
+        resetPlayer = Self.makeTonePlayer(notes: [(start: 0, freq: 659.25), (start: 0.13, freq: 987.77)],
+                                          seconds: 0.8, decay: 7)
         setupRemoteCommands()
     }
 
     // MARK: - Opening books and chapters
 
-    func open(_ book: Book) {
+    func open(_ book: Book, fromStart: Bool = false) {
         saveProgress()
         // Switching books isn't a "pause", so it shouldn't cause a rewind later.
         if isPlaying { skipNextPauseStamp = true }
@@ -150,8 +157,8 @@ final class PlayerManager: ObservableObject {
         let defaults = UserDefaults.standard
         let key = progressKey(for: book)
         defaults.set(key, forKey: "lastBookKey")
-        let savedChapter = defaults.integer(forKey: "chapter." + key)
-        let savedPosition = defaults.double(forKey: "pos." + key)
+        let savedChapter = fromStart ? 0 : defaults.integer(forKey: "chapter." + key)
+        let savedPosition = fromStart ? 0 : defaults.double(forKey: "pos." + key)
         let index = min(max(savedChapter, 0), book.chapters.count - 1)
         loadChapter(index, start: savedPosition, play: false)
     }
@@ -348,12 +355,19 @@ final class PlayerManager: ObservableObject {
         guard let book else { return }
         if chapterIndex + 1 < book.chapters.count {
             loadChapter(chapterIndex + 1, play: true)
-        } else {
-            // Finished the whole book: next time start from the beginning.
-            let key = progressKey(for: book)
-            UserDefaults.standard.set(0, forKey: "chapter." + key)
-            UserDefaults.standard.set(0.0, forKey: "pos." + key)
+            return
         }
+
+        // That was the last file in this folder. Get the first file of the next folder
+        // ready, but wait for the person to press play.
+        if let i = bookOrder.firstIndex(where: { $0.id == book.id }), i + 1 < bookOrder.count {
+            open(bookOrder[i + 1], fromStart: true)
+        }
+
+        // Next time the finished book is opened, it starts from the beginning.
+        let key = progressKey(for: book)
+        UserDefaults.standard.set(0, forKey: "chapter." + key)
+        UserDefaults.standard.set(0.0, forKey: "pos." + key)
     }
 
     // MARK: - Sleep timer
@@ -395,21 +409,39 @@ final class PlayerManager: ObservableObject {
         dingPlayer.play()
     }
 
-    /// Builds a short bell-like tone in code, so no sound file is needed.
-    private static func makeDingPlayer() -> AVAudioPlayer? {
+    private func playResetChime() {
+        guard let resetPlayer else { return }
+        resetPlayer.volume = baseVolume
+        resetPlayer.currentTime = 0
+        resetPlayer.play()
+    }
+
+    /// Builds a short bell-like sound in code, so no sound file is needed.
+    /// Each note is (start time in seconds, pitch in Hz).
+    private static func makeTonePlayer(notes: [(start: Double, freq: Double)],
+                                       seconds: Double,
+                                       decay: Double) -> AVAudioPlayer? {
         let sampleRate = 44100
-        let count = sampleRate          // one second of sound
+        let count = Int(Double(sampleRate) * seconds)
+        var mix = [Double](repeating: 0, count: count)
+        for note in notes {
+            let first = Int(note.start * Double(sampleRate))
+            guard first < count else { continue }
+            let w = 2 * Double.pi * note.freq
+            for i in first..<count {
+                let t = Double(i - first) / Double(sampleRate)
+                let attack = min(1.0, t / 0.004)
+                let envelope = exp(-decay * t) * attack
+                let a = sin(w * t)
+                let b = sin(1.5 * w * t)
+                let c = sin(2 * w * t)
+                mix[i] += (0.6 * a + 0.25 * b + 0.15 * c) * envelope
+            }
+        }
         var samples: [Int16] = []
         samples.reserveCapacity(count)
-        for i in 0..<count {
-            let t = Double(i) / Double(sampleRate)
-            let attack = min(1.0, t / 0.004)
-            let envelope = exp(-5.0 * t) * attack
-            let a = sin(2 * Double.pi * 880 * t)
-            let b = sin(2 * Double.pi * 1320 * t)
-            let c = sin(2 * Double.pi * 1760 * t)
-            let tone = 0.6 * a + 0.25 * b + 0.15 * c
-            let level = max(-1.0, min(1.0, tone * envelope))
+        for value in mix {
+            let level = max(-1.0, min(1.0, value))
             samples.append(Int16(level * 0.7 * Double(Int16.max)))
         }
 
@@ -461,6 +493,7 @@ final class PlayerManager: ObservableObject {
         lastShake = Date()
         resetSleepTimer()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        playResetChime()
     }
 
     // MARK: - Saved progress
