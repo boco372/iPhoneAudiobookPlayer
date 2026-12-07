@@ -491,9 +491,11 @@ final class PlayerManager: ObservableObject {
         guard sleepEnabled, isPlaying, magnitude > shakeThreshold else { return }
         guard Date().timeIntervalSince(lastShake) > 2 else { return }
         lastShake = Date()
+        // Only chime if the one-minute warning ding has already sounded in this sleep period.
+        let warningHadSounded = warningPlayed
         resetSleepTimer()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        playResetChime()
+        if warningHadSounded { playResetChime() }
     }
 
     // MARK: - Saved progress
